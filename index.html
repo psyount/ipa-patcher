@@ -1070,7 +1070,17 @@ $("share").onclick = async () => {
 
 // ── 오프라인에서도 열리게 (GitHub Pages 등 https 에서만)
 if ("serviceWorker" in navigator && location.protocol === "https:" && window.top === window.self) {
-  navigator.serviceWorker.register("sw.js").catch(() => {});
+  navigator.serviceWorker.register("sw.js", { updateViaCache: "none" }).then((reg) => {
+    // 홈 화면 앱은 오래 켜져 있으니, 다시 앞으로 올 때마다 새 버전 확인
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) reg.update().catch(() => {}); });
+  }).catch(() => {});
+  // 새 버전이 설치되면 한 번 새로고침 (작업 중이 아닐 때만)
+  let hadController = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    if (!hadController) { hadController = true; return; }       // 첫 설치 때는 새로고침 안 함
+    if (!state.entries) location.reload();
+    else log("새 버전이 있어요. 지금 작업을 마친 뒤 앱을 다시 열면 적용돼요.", "w");
+  });
 }
 
 // ── 만들기
