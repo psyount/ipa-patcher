@@ -1,6 +1,6 @@
 // 오프라인에서도 열리게 하는 서비스 워커.
 // 인터넷이 되면 항상 최신 파일을 받고(그리고 저장), 안 되면 저장해 둔 파일을 쓴다.
-const CACHE = "ipa-patcher-v1";
+const CACHE = "ipa-patcher-v2";
 const SHELL = ["./", "./index.html", "./manifest.webmanifest", "./icon-180.png", "./icon-192.png", "./icon-512.png", "./favicon.png"];
 
 self.addEventListener("install", (e) => {

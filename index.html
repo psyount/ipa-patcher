@@ -97,8 +97,20 @@
     display: flex; align-items: center; gap: 10px; padding: 8px 10px; border: 1px solid var(--line);
     border-radius: 9px; margin-bottom: 6px; font-family: var(--mono); font-size: 13px;
   }
-  ul.dylibs li span { flex: 1; word-break: break-all; }
+  ul.dylibs li > span { flex: 1; word-break: break-all; }
   ul.dylibs li button { padding: 2px 9px; font-size: 13px; }
+  ul.existing li { cursor: pointer; flex-wrap: wrap; }
+  ul.existing li.off { opacity: .5; }
+  ul.existing li.off span.nm { text-decoration: line-through; }
+  ul.existing input { width: 18px; height: 18px; margin: 0; flex: none; }
+  .tag.t-info { background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); }
+  .tag.t-plain { background: var(--line); color: var(--muted); }
+  ul.existing li { align-items: flex-start; }
+  ul.existing input { margin-top: 2px; }
+  ul.existing .body { flex: 1; min-width: 0; display: grid; gap: 5px; }
+  ul.existing .nm { word-break: break-all; }
+  ul.existing .nm small { color: var(--muted); font-family: -apple-system, BlinkMacSystemFont, sans-serif; margin-left: 6px; }
+  ul.existing .tags { display: flex; flex-wrap: wrap; gap: 5px; font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", sans-serif; }
   .warn { color: var(--warn); background: var(--warn-bg); border-radius: 8px; padding: 8px 10px; font-size: 13px; margin-top: 8px; }
   .tag { font-family: inherit; font-size: 11px; padding: 1px 6px; border-radius: 5px; background: var(--warn-bg); color: var(--warn); }
   label.check { display: flex; gap: 8px; align-items: center; font-size: 14px; cursor: pointer; }
@@ -148,7 +160,20 @@
   </section>
 
   <section class="card disabled" id="step-dylib">
-    <h2><span class="num">4</span>dylib 삽입</h2>
+    <h2><span class="num">4</span>dylib · 프레임워크</h2>
+    <div id="existing-box" hidden>
+      <div class="row" style="justify-content:space-between;margin-bottom:8px">
+        <b style="font-size:14px">IPA에 들어 있는 것 <span class="muted" id="existing-count"></span></b>
+        <span class="row" style="gap:6px">
+          <button id="existing-all" style="padding:4px 10px;font-size:13px">모두 선택</button>
+          <button id="existing-none" style="padding:4px 10px;font-size:13px">모두 해제</button>
+        </span>
+      </div>
+      <div class="muted" style="margin-bottom:8px">체크를 끈 항목은 최종 IPA에서 빠지고, 실행 파일이 불러오는 명령도 같이 정리돼요.</div>
+      <ul class="dylibs existing" id="existing-list"></ul>
+      <div class="warn" id="existing-warn" hidden></div>
+      <b style="font-size:14px;display:block;margin:16px 0 8px">새로 넣을 dylib</b>
+    </div>
     <ul class="dylibs" id="dylib-list"></ul>
     <div class="row">
       <button id="dylib-btn">dylib 추가</button>
@@ -425,6 +450,180 @@ function injectDylib(u8, installPath, weak) {
   });
 }
 
+// 기존 dylib 빼기: 실행 파일의 로드 명령을 정리한다.
+// 뒤에 다른 dylib 로드 명령이 없으면 통째로 지우고, 있으면 지우는 대신 weak 로 바꾼다.
+// (중간 것을 지우면 뒤 라이브러리들의 번호(ordinal)가 밀려서 심볼 연결이 깨지기 때문)
+const LOAD_CMDS = new Set([0xC, 0x20, 0x80000018, 0x8000001F, 0x80000023]);
+
+// 실행 파일의 심볼 연결(binding)이 실제로 쓰는 라이브러리 번호(ordinal) 목록.
+// 읽을 수 없으면 null → 안전하게 '모두 쓰는 중'으로 취급
+function usedOrdinals(u8, dv, base, headerSize, ncmds) {
+  const used = new Set();
+  let found = false;
+  const uleb = (pos) => { let v = 0, s = 0, b; do { b = u8[pos.p++]; v += (b & 0x7F) * 2 ** s; s += 7; } while (b & 0x80); return v; };
+  try {
+    for (let i = 0, p = base + headerSize; i < ncmds; i++) {
+      const cmd = dv.getUint32(p, true), size = dv.getUint32(p + 4, true);
+      if (cmd === 0x80000034) {                                  // LC_DYLD_CHAINED_FIXUPS
+        found = true;
+        const h = base + dv.getUint32(p + 8, true);
+        const importsOff = dv.getUint32(h + 8, true), count = dv.getUint32(h + 16, true), fmt = dv.getUint32(h + 20, true);
+        for (let k = 0; k < count; k++) {
+          let ord;
+          if (fmt === 1) ord = dv.getUint32(h + importsOff + k * 4, true) & 0xFF;
+          else if (fmt === 2) ord = dv.getUint32(h + importsOff + k * 8, true) & 0xFF;
+          else if (fmt === 3) ord = dv.getUint32(h + importsOff + k * 16, true) & 0xFFFF;
+          else return null;
+          used.add(ord);
+        }
+      } else if (cmd === 0x22 || cmd === 0x80000022) {           // LC_DYLD_INFO(_ONLY)
+        found = true;
+        for (const [o, n] of [[8 + 8, 8 + 12], [8 + 24, 8 + 28]]) {   // bind, lazy_bind
+          const off = dv.getUint32(p + o, true), len = dv.getUint32(p + n, true);
+          const pos = { p: base + off }, end = base + off + len;
+          while (pos.p < end) {
+            const b = u8[pos.p++], op = b & 0xF0, imm = b & 0x0F;
+            if (op === 0x10) used.add(imm);
+            else if (op === 0x20) used.add(uleb(pos));
+            else if (op === 0x40) { while (u8[pos.p++]); }
+            else if (op === 0x60 || op === 0x70 || op === 0x80 || op === 0xA0) uleb(pos);
+            else if (op === 0xC0) { uleb(pos); uleb(pos); }
+            else if (op === 0xD0 && imm === 0) uleb(pos);
+          }
+        }
+      }
+      p += size;
+    }
+  } catch { return null; }
+  return found ? used : new Set();
+}
+function removeDylibCmds(u8, paths) {
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  let out = null;
+  for (const base of machoSlices(dv)) {
+    const cnt = { removed: 0, weakened: 0 };
+    const pending = new Set(paths);           // 조각마다 따로 처리
+    for (;;) {
+      const s = scanSlice(u8, dv, base);
+      if (s.encrypted) throw new PatchError("암호화된(App Store 원본) 실행 파일이에요. 복호화된 IPA가 필요해요.");
+      const cmds = [];
+      for (let i = 0, p = base + s.headerSize; i < s.ncmds; i++) {
+        const cmd = dv.getUint32(p, true), size = dv.getUint32(p + 4, true);
+        let path = null;
+        if (LOAD_CMDS.has(cmd)) {
+          const raw = u8.subarray(p + dv.getUint32(p + 8, true), p + size), z = raw.indexOf(0);
+          path = td.decode(z < 0 ? raw : raw.subarray(0, z));
+        }
+        cmds.push({ p, cmd, size, path });
+        p += size;
+      }
+      const hasLater = (i) => cmds.slice(i + 1).some((x) => x.path !== null);
+      // 아직 처리 안 된 대상 중 맨 뒤의 것. (뒤에 다른 dylib가 있으면서 이미 weak 인 것은 처리 끝난 것)
+      let idx = -1;
+      for (let i = cmds.length - 1; i >= 0; i--) {
+        const c = cmds[i];
+        if (c.path === null || !pending.has(c.path)) continue;
+        if (c.cmd === LC_LOAD_WEAK_DYLIB && hasLater(i)) continue;
+        idx = i; break;
+      }
+      if (idx < 0) break;
+      const c = cmds[idx];
+      const ordinal = cmds.slice(0, idx + 1).filter((x) => x.path !== null).length;
+      const used = usedOrdinals(u8, dv, base, s.headerSize, s.ncmds);
+      const inUse = used === null || used.has(ordinal);
+      if (hasLater(idx) || inUse) {
+        if (c.cmd === LC_LOAD_WEAK_DYLIB) { pending.delete(c.path); continue; }   // 이미 weak 이고 지울 수 없음 → 그대로 둠
+        dv.setUint32(c.p, LC_LOAD_WEAK_DYLIB, true);
+        cnt.weakened++;
+      } else {
+        const end = base + s.headerSize + s.sizeofcmds;
+        u8.copyWithin(c.p, c.p + c.size, end);
+        u8.fill(0, end - c.size, end);
+        dv.setUint32(base + 16, s.ncmds - 1, true);
+        dv.setUint32(base + 20, s.sizeofcmds - c.size, true);
+        cnt.removed++;
+      }
+    }
+    out = out || cnt;            // FAT 이면 첫 조각 기준으로 알려줌 (조각마다 똑같이 처리됨)
+  }
+  return out || { removed: 0, weakened: 0 };
+}
+
+// 바이너리가 불러오는 라이브러리 경로들 (자기 자신 ID 는 빼고)
+function loadedPaths(u8) {
+  const out = new Set();
+  try {
+    const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+    for (const base of machoSlices(dv)) {
+      const magic = dv.getUint32(base, true);
+      const hs = magic === 0xFEEDFACF ? 32 : magic === 0xFEEDFACE ? 28 : 0;
+      if (!hs) continue;
+      const n = dv.getUint32(base + 16, true);
+      for (let i = 0, p = base + hs; i < n; i++) {
+        const cmd = dv.getUint32(p, true), size = dv.getUint32(p + 4, true);
+        if (LOAD_CMDS.has(cmd)) {
+          const raw = u8.subarray(p + dv.getUint32(p + 8, true), p + size), z = raw.indexOf(0);
+          out.add(td.decode(z < 0 ? raw : raw.subarray(0, z)));
+        }
+        p += size;
+      }
+    }
+  } catch { /* Mach-O 가 아니면 빈 목록 */ }
+  return [...out];
+}
+
+// IPA 안의 기존 dylib · 프레임워크 목록 만들기
+async function listExisting(entries, appDir, exeEntry) {
+  const items = new Map();
+  const fw = appDir + "Frameworks/";
+  const add = (key, init) => items.get(key) || items.set(key, { size: 0, loadPaths: [], ...init }).get(key);
+
+  for (const e of entries) {
+    if (!e.name.startsWith(fw) || e.name.endsWith("/")) continue;
+    const rest = e.name.slice(fw.length);
+    const m = rest.match(/^([^/]+\.framework)\//);
+    if (m) add(fw + m[1] + "/", { kind: "framework", name: m[1], prefix: fw + m[1] + "/" }).size += e.usize;
+    else if (!rest.includes("/") && /\.dylib$/i.test(rest)) add(e.name, { kind: "dylib", name: rest, file: e.name }).size += e.usize;
+  }
+
+  // 실행 파일이 직접 불러오는 앱 내부 dylib (Frameworks 밖에 있는 것도 포함)
+  if (exeEntry) {
+    const u8 = await entryData(exeEntry);
+    const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+    const paths = new Set();
+    for (const b of machoSlices(dv)) { try { scanSlice(u8, dv, b).dylibs.forEach((p) => paths.add(p)); } catch { /* 무시 */ } }
+    for (const p of paths) {
+      let rel = null;
+      if (p.startsWith("@executable_path/")) rel = p.slice(17);
+      else if (p.startsWith("@loader_path/")) rel = p.slice(13);
+      else if (p.startsWith("@rpath/")) rel = "Frameworks/" + p.slice(7);
+      if (rel === null) continue;
+      const full = appDir + rel.replace(/^\.\//, "");
+      const fm = full.match(/^(.*?\.framework\/)/);
+      let it = fm ? items.get(fm[1]) : items.get(full);
+      if (!it && !fm) {
+        const e = entries.find((x) => x.name === full);
+        if (e) it = add(full, { kind: "dylib", name: rel, file: full, size: e.usize });
+      }
+      if (it) it.loadPaths.push(p);
+    }
+  }
+
+  const list = [...items.values()];
+  for (const it of list) {
+    const base = it.name.replace(/\.(framework|dylib)$/i, "");
+    it.swift = /^libswift/i.test(base);
+    it.hook = /^(CydiaSubstrate|libsubstrate|ellekit|libellekit|substitute|libhooker|Orion|libinjector)/i.test(base);
+    if (it.kind === "dylib" && !it.swift && it.size < 30 << 20) {
+      const e = entries.find((x) => x.name === it.file);
+      try { it.substrate = bytesInclude(await entryData(e), "CydiaSubstrate"); } catch { /* 무시 */ }
+    }
+    it.injected = it.hook || it.substrate || (it.kind === "dylib" && !it.swift);
+    it.keep = true;
+  }
+  return list.sort((a, b) => (b.injected - a.injected) || a.name.localeCompare(b.name));
+}
+
 /* ════════════════════════════════════════════════════════════
    3. plist (Info.plist 등) 읽기·쓰기
    읽기: 바이너리 / XML 둘 다,  쓰기: XML (iOS가 그대로 읽어요)
@@ -578,9 +777,9 @@ function findApp(entries) {
   return { appDir: e.name.slice(0, -"Info.plist".length), infoEntry: e };
 }
 
-async function patchIpa({ entries, dylibs, weak, newName, iconBitmap, log }) {
+async function patchIpa({ entries, existing = [], dylibs, weak, newName, iconBitmap, log }) {
   entries = entries.map((e) => ({ ...e }));              // 원본은 그대로 두고 복사본을 고친다
-  const byName = new Map(entries.map((e) => [e.name, e]));
+  let byName = new Map(entries.map((e) => [e.name, e]));
   const put = (name, data, mode) => {
     const e = byName.get(name);
     if (e) { e.data = data; return; }
@@ -592,22 +791,54 @@ async function patchIpa({ entries, dylibs, weak, newName, iconBitmap, log }) {
   const info = parsePlist(await entryData(infoEntry));
   const exeName = appDir + info.CFBundleExecutable;
 
-  log("[1/4] dylib 삽입");
+  const exeEntry = byName.get(exeName);
+  let exe = null;                                          // 고친 실행 파일 (필요할 때만 만든다)
+  const getExe = async () => {
+    if (!exeEntry) throw new PatchError(`실행 파일을 찾지 못했어요: ${exeName}`);
+    return exe || (exe = (await entryData(exeEntry)).slice());
+  };
+
+  log("[1/5] 기존 dylib · 프레임워크 정리");
+  const drop = existing.filter((it) => !it.keep);
+  if (!drop.length) log("      (모두 유지)");
+  else {
+    const loadPaths = new Set(drop.flatMap((it) => it.loadPaths));
+    if (loadPaths.size) {
+      const r = removeDylibCmds(await getExe(), loadPaths);
+      log(`      실행 파일 로드 명령: ${r.removed}개 삭제` + (r.weakened ? `, ${r.weakened}개 weak 로 변경(앱 코드가 연결돼 있거나 순서 유지가 필요해서)` : ""));
+    }
+    const gone = (name) => drop.some((it) => (it.prefix ? name.startsWith(it.prefix) : name === it.file));
+    const before = entries.length;
+    entries = entries.filter((e) => !gone(e.name));
+    byName = new Map(entries.map((e) => [e.name, e]));
+    for (const it of drop) log(`      − ${it.name}`, "o");
+    log(`      파일 ${before - entries.length}개 제거`);
+
+    // 남긴 것 중에 뺀 것을 필요로 하는 게 있는지 확인 (경고만)
+    for (const it of existing.filter((x) => x.keep)) {
+      const bin = it.prefix ? byName.get(it.prefix + it.name.replace(/\.framework$/i, "")) : byName.get(it.file);
+      if (!bin || bin.usize > 60 << 20) continue;
+      const loads = loadedPaths(await entryData(bin));
+      const needs = drop.filter((d) => loads.some((p) =>
+        d.kind === "framework" ? p.includes(`/${d.name}/`) || p.startsWith(`${d.name}/`) : p === d.name || p.endsWith(`/${d.name}`)));
+      if (needs.length) log(`      ⚠ ${it.name} 이(가) 뺀 ${needs.map((d) => d.name).join(", ")} 을(를) 필요로 해요. 실행 중 꺼질 수 있어요.`, "w");
+    }
+  }
+
+  log("[2/5] dylib 삽입");
   if (!dylibs.length) log("      (건너뜀)");
   else {
-    const exeEntry = byName.get(exeName);
-    if (!exeEntry) throw new PatchError(`실행 파일을 찾지 못했어요: ${exeName}`);
-    const exe = (await entryData(exeEntry)).slice();      // 복사본에서 작업
+    await getExe();
     for (const d of dylibs) {
       const installPath = `@executable_path/Frameworks/${d.name}`;
       const res = injectDylib(exe, installPath, weak);
       put(`${appDir}Frameworks/${d.name}`, d.data, 0o755);
       log(`      ${d.name} → ${installPath}  (${[...new Set(res)].join(", ")}${weak ? ", weak" : ""})`, "o");
     }
-    put(exeName, exe, 0o755);
   }
+  if (exe) put(exeName, exe, 0o755);
 
-  log("[2/4] 이름 변경");
+  log("[3/5] 이름 변경");
   if (newName) {
     const old = info.CFBundleDisplayName || info.CFBundleName;
     info.CFBundleDisplayName = newName;
@@ -622,7 +853,7 @@ async function patchIpa({ entries, dylibs, weak, newName, iconBitmap, log }) {
     log(`      '${old}' → '${newName}'` + (langs.length ? `  (언어별 파일도 수정: ${langs.join(", ")})` : ""), "o");
   } else log("      (건너뜀)");
 
-  log("[3/4] 아이콘 변경");
+  log("[4/5] 아이콘 변경");
   if (iconBitmap) {
     for (const [tail, px] of ICON_SIZES) put(`${appDir}${ICON_PREFIX}${tail}`, await makeIconPng(iconBitmap, px), 0o644);
     // CFBundleIconName(Assets.car 속 아이콘)을 빼면 iOS가 아래 PNG 목록을 대신 써요
@@ -638,7 +869,7 @@ async function patchIpa({ entries, dylibs, weak, newName, iconBitmap, log }) {
 
   put(infoEntry.name, plistToXml(info), 0o644);
 
-  log("[4/4] 새 IPA 묶는 중…");
+  log("[5/5] 새 IPA 묶는 중…");
   return writeZip(entries);
 }
 
@@ -646,7 +877,7 @@ async function patchIpa({ entries, dylibs, weak, newName, iconBitmap, log }) {
    6. 화면
    ════════════════════════════════════════════════════════════ */
 const $ = (id) => document.getElementById(id);
-const state = { entries: null, ipaName: "", appName: "", dylibs: [], iconBitmap: null, downloadUrl: null, blob: null, fileName: "" };
+const state = { entries: null, ipaName: "", appName: "", dylibs: [], existing: [], iconBitmap: null, downloadUrl: null, blob: null, fileName: "" };
 
 // Claude 아티팩트 안에서 열렸을 때는 일반 다운로드가 막혀 있어서, 아티팩트의 다운로드 기능을 쓴다.
 // (.ipa 확장자는 허용되지 않아 .ipa.zip 으로 저장 → 끝의 .zip 만 지우면 IPA)
@@ -690,6 +921,8 @@ async function loadIpa(file) {
     const info = parsePlist(await entryData(infoEntry));
     const exe = entries.find((e) => e.name === appDir + info.CFBundleExecutable);
     const encrypted = exe ? isEncrypted(await entryData(exe)) : false;
+    state.existing = await listExisting(entries, appDir, exe);
+    renderExisting();
 
     Object.assign(state, { entries, ipaName: file.name.replace(/\.ipa$/i, ""), appName: info.CFBundleDisplayName || info.CFBundleName || "" });
     drop.innerHTML = `<b>${file.name.replace(/</g, "&lt;")}</b><br><span class="muted">${fmtSize(file.size)} · 다른 파일로 바꾸려면 클릭</span>`;
@@ -705,7 +938,7 @@ async function loadIpa(file) {
     for (const id of ["step-name", "step-icon", "step-dylib"]) $(id).classList.remove("disabled");
     $("build").disabled = false;
   } catch (err) {
-    state.entries = null;
+    state.entries = null; state.existing = []; renderExisting();
     $("build").disabled = true;
     drop.innerHTML = `<b>다시 시도해 주세요</b><br><span class="muted">${err.message}</span>`;
     $("app-info").classList.remove("show");
@@ -762,6 +995,60 @@ function renderDylibs() {
   $("substrate-warn").hidden = !state.dylibs.some((d) => d.substrate);
 }
 
+// ── IPA에 이미 들어 있는 dylib · 프레임워크
+function renderExisting() {
+  const box = $("existing-box"), ul = $("existing-list");
+  box.hidden = !state.existing.length;
+  ul.innerHTML = "";
+  state.existing.forEach((it) => {
+    const li = document.createElement("li");
+    const cb = document.createElement("input");
+    cb.type = "checkbox"; cb.checked = it.keep;
+    cb.onchange = () => { it.keep = cb.checked; updateExisting(); };
+    li.onclick = (e) => { if (e.target !== cb) { cb.checked = !cb.checked; cb.onchange(); } };
+    const body = document.createElement("div");
+    body.className = "body";
+    const nm = document.createElement("span");
+    nm.className = "nm";
+    nm.textContent = it.name;
+    const sz = document.createElement("small");
+    sz.textContent = fmtSize(it.size);
+    nm.append(sz);
+    const tagBox = document.createElement("div");
+    tagBox.className = "tags";
+    body.append(nm, tagBox);
+    li.append(cb, body);
+    const tags = [];
+    if (it.hook) tags.push(["후킹 프레임워크", ""]);
+    else if (it.substrate) tags.push(["CydiaSubstrate", ""]);
+    else if (it.injected) tags.push(["주입된 dylib 추정", ""]);
+    else if (it.swift) tags.push(["Swift 런타임", "t-plain"]);
+    else tags.push(["앱 원래 구성", "t-plain"]);
+    if (it.loadPaths.length) tags.push(["실행 파일이 불러옴", "t-info"]);
+    for (const [t, cls] of tags) {
+      const s = document.createElement("span");
+      s.className = "tag " + cls; s.textContent = t;
+      tagBox.append(s);
+    }
+    it.li = li;
+    ul.append(li);
+  });
+  updateExisting();
+}
+function updateExisting() {
+  const off = state.existing.filter((it) => !it.keep);
+  for (const it of state.existing) it.li?.classList.toggle("off", !it.keep);
+  $("existing-count").textContent = `(${state.existing.length - off.length}/${state.existing.length} 포함)`;
+  const risky = off.filter((it) => !it.injected);
+  const w = $("existing-warn");
+  w.hidden = !risky.length;
+  w.textContent = risky.length
+    ? `${risky.map((it) => it.name).join(", ")} 은(는) 앱이 원래 쓰는 부품이에요. 빼면 그 기능을 쓰는 순간 앱이 꺼질 수 있어요.`
+    : "";
+}
+$("existing-all").onclick = () => { state.existing.forEach((it) => (it.keep = true)); renderExisting(); };
+$("existing-none").onclick = () => { state.existing.forEach((it) => (it.keep = false)); renderExisting(); };
+
 // ── 다운로드 (아티팩트 안이면 아티팩트 저장 기능, 아니면 일반 <a download>)
 $("download").onclick = async (ev) => {
   if (!downloadsApi || !state.blob) return;
@@ -794,7 +1081,7 @@ $("build").onclick = async () => {
   try {
     const newName = $("name-input").value.trim();
     const blob = await patchIpa({
-      entries: state.entries, dylibs: state.dylibs, weak: $("weak-input").checked,
+      entries: state.entries, existing: state.existing, dylibs: state.dylibs, weak: $("weak-input").checked,
       newName, iconBitmap: state.iconBitmap, log,
     });
     const fileName = `${(newName || state.ipaName).replace(/[\\/:*?"<>|]/g, "_")}_patched.ipa`;

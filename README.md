@@ -39,8 +39,11 @@ python3 ipa_patcher.py 원본.ipa -o 결과.ipa \
 ## 하는 일
 
 1. **dylib 삽입**: `.app/Frameworks/`에 복사하고, 메인 실행 파일의 Mach-O 헤더 빈 공간에 `LC_LOAD_DYLIB`(`@executable_path/Frameworks/…`)를 추가해요. FAT 실행 파일도 지원해요.
-2. **이름 변경**: `Info.plist`의 `CFBundleDisplayName` / `CFBundleName`과 각 언어의 `InfoPlist.strings`를 바꿔요.
-3. **아이콘 변경**: 아이폰·아이패드용 4가지 크기 PNG를 만들어 넣고, `CFBundleIconName`을 지워서 iOS가 새 PNG를 쓰게 해요.
+2. **기존 dylib · 프레임워크 고르기** (웹 버전): IPA에 이미 들어 있는 dylib · 프레임워크를 체크 목록으로 보여 줘요. 체크를 끈 것은 파일이 빠지고, 실행 파일의 로드 명령도 정리돼요.
+   - 앱 코드가 실제로 쓰는 라이브러리이거나 뒤에 다른 라이브러리가 있으면, 지우지 않고 weak 로 바꿔요. 라이브러리 번호(ordinal)가 밀려서 앱이 안 켜지는 걸 막기 위해서예요.
+   - 남긴 것 중에 뺀 것을 필요로 하는 게 있으면 경고해요.
+3. **이름 변경**: `Info.plist`의 `CFBundleDisplayName` / `CFBundleName`과 각 언어의 `InfoPlist.strings`를 바꿔요.
+4. **아이콘 변경**: 아이폰·아이패드용 4가지 크기 PNG를 만들어 넣고, `CFBundleIconName`을 지워서 iOS가 새 PNG를 쓰게 해요.
 
 ## 주의
 
